@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import http from 'node:http';
 import { Telegraf } from 'telegraf';
 import type { LibSQLDatabase } from 'drizzle-orm/libsql';
 import { createDatabase } from './db/index.js';
@@ -10,6 +11,15 @@ const token = process.env.BOT_TOKEN;
 if (!token) {
   throw new Error('BOT_TOKEN is required');
 }
+
+const port = process.env.PORT || 3000;
+const server = http.createServer((_req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain' });
+  res.end('Bot is running!\n');
+});
+server.listen(port, () => {
+  console.log(`Health check server listening on port ${port}`);
+});
 
 const bot = new Telegraf(token);
 const db = createDatabase() as unknown as LibSQLDatabase;
