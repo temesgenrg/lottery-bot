@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS `users` (
   `referred_by` integer,
   `scene_state` text,
   `deposit_id` integer,
+  `has_posted_in_group` integer DEFAULT 0 NOT NULL,
   `created_at` text DEFAULT CURRENT_TIMESTAMP NOT NULL,
   `updated_at` text DEFAULT CURRENT_TIMESTAMP NOT NULL
 );

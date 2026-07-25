@@ -27,6 +27,9 @@ export async function ensureSchema(db: LibSQLDatabase<any>) {
   if (!userInfo.rows.some((row: any) => row.name === 'is_banned')) {
     await client.execute({ sql: 'ALTER TABLE users ADD COLUMN is_banned INTEGER DEFAULT 0 NOT NULL', args: [] });
   }
+  if (!userInfo.rows.some((row: any) => row.name === 'has_posted_in_group')) {
+    await client.execute({ sql: 'ALTER TABLE users ADD COLUMN has_posted_in_group INTEGER DEFAULT 0 NOT NULL', args: [] });
+  }
 
   const defaultSettings = [
     ['current_round', '1'],

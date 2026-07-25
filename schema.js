@@ -10,6 +10,7 @@ export const users = table('users', {
   languageCode: text('language_code'),
   isAdmin: integer('is_admin', { mode: 'boolean' }).default(false).notNull(),
   isBanned: integer('is_banned', { mode: 'boolean' }).default(false).notNull(),
+  hasPostedInGroup: integer('has_posted_in_group', { mode: 'boolean' }).default(false).notNull(),
   referralCode: text('referral_code').unique(),
   referredBy: integer('referred_by'),
   sceneState: text('scene_state'),

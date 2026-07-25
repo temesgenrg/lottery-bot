@@ -9,6 +9,19 @@ export default async function (message, workerOrigin = '') {
     return;
   }
 
+  // Intercept messages in @giftylottery group to track user winning posts
+  if (message.chat && (message.chat.type === 'group' || message.chat.type === 'supergroup') && message.chat.username === 'giftylottery') {
+    const fromId = message.from?.id;
+    if (fromId) {
+      const userObj = await storage.getUserByTelegramId(fromId);
+      if (userObj && !userObj.hasPostedInGroup) {
+        await storage.markUserPostedInGroup(userObj.id, true);
+        console.log(`User ${userObj.id} (@${userObj.username}) marked as posted in group.`);
+      }
+    }
+    return;
+  }
+
   const telegramId = message.from.id;
   const chatId = message.chat.id;
 
@@ -45,13 +58,18 @@ export default async function (message, workerOrigin = '') {
   }
 
   // Define main reply keyboard
-  const keyboardRows = [
-    [{ text: '🎟️ Play' }, { text: '💰 Wallet' }],
-    [{ text: '💳 Deposit' }, { text: '💸 Withdraw' }],
-    [{ text: '📜 History' }, { text: '💬 Support' }, { text: '❓ Help' }]
-  ];
+  let keyboardRows;
   if (isAdmin(telegramId)) {
-    keyboardRows.push([{ text: '⚙️ Admin Panel' }]);
+    keyboardRows = [
+      [{ text: '⚙️ Admin Panel' }]
+    ];
+  } else {
+    keyboardRows = [
+      [{ text: '🎟️ Play' }, { text: '💰 Wallet' }],
+      [{ text: '💳 Deposit' }, { text: '💸 Withdraw' }],
+      [{ text: '🎫 My Tickets' }, { text: '📜 History' }],
+      [{ text: '💬 Support' }, { text: '❓ Help' }]
+    ];
   }
   const mainKeyboard = {
     keyboard: keyboardRows,
@@ -60,6 +78,43 @@ export default async function (message, workerOrigin = '') {
 
   // 3. Process commands / global keyboard overrides if any
   const normalizedText = text.trim();
+
+  // Handle replies to support updates
+  if (message.reply_to_message && message.reply_to_message.text) {
+    const match = message.reply_to_message.text.match(/^✉️ Support Update \(Ticket #(\d+)\):/);
+    if (match) {
+      const ticketId = Number(match[1]);
+      let ticket = await storage.appendSupportTicketMessage(ticketId, normalizedText);
+      if (!ticket) {
+        ticket = await storage.createSupportTicket(user.id, normalizedText);
+      }
+      const walletInfo = await storage.getWallet(user.id);
+      
+      const caption = `⚠️ Support Reply (Ticket #${ticket.id})\nFrom: ${message.from.first_name || 'User'} (${message.from.username ? '@' + message.from.username : 'no username'} / ID: ${message.from.id})\nWallet Balance: ${walletInfo?.balance ?? 0} ETB\n\nNew Message: ${normalizedText}`;
+      const keyboard = {
+        inline_keyboard: [
+          [
+            { text: 'Reply', callback_data: `admin:support:reply:${ticket.id}` },
+            { text: 'Resolve', callback_data: `admin:support:resolve:${ticket.id}` }
+          ]
+        ]
+      };
+      for (const val of config.ADMIN_TELEGRAM_IDS.split(',').map((v) => Number(v.trim())).filter(Boolean)) {
+        try {
+          await api.sendMessage({ chat_id: val, text: caption, reply_markup: keyboard });
+        } catch (err) {
+          console.error(`Failed to send support notification to admin ${val}`, err);
+        }
+      }
+      
+      await api.sendMessage({
+        chat_id: chatId,
+        text: 'Thank you! Your follow-up has been added to the ticket.',
+        reply_markup: mainKeyboard
+      });
+      return;
+    }
+  }
 
   if (normalizedText === '/cancel') {
     await storage.clearUserScene(telegramId);
@@ -96,16 +151,15 @@ export default async function (message, workerOrigin = '') {
       return;
     }
 
-    const tickets = await storage.getTicketsForRound(round.id);
-    const takenNumbers = new Set(tickets.map(t => t.ticketNumber));
-
-    await storage.setUserScene(telegramId, 'buy_ticket');
-    
-    const replyMarkup = generateTicketGrid(round, takenNumbers);
+    const replyMarkup = {
+      inline_keyboard: [
+        [{ text: '🎟️ Buy Ticket', callback_data: `ticket:buy_auto:${round.id}` }]
+      ]
+    };
 
     await api.sendMessage({
       chat_id: chatId,
-      text: `🎟️ Round #${round.roundNumber}\n🎫 Price: ${round.ticketPrice} ETB\n📊 Tickets sold: ${tickets.length}\n\nSelect a number from the grid below to purchase (or type it):`,
+      text: `🎟️ Round #${round.roundNumber}\n🎫 Price: ${round.ticketPrice} ETB\n\nClick below to purchase a ticket!`,
       reply_markup: replyMarkup
     });
     return;
@@ -117,6 +171,32 @@ export default async function (message, workerOrigin = '') {
     await api.sendMessage({
       chat_id: chatId,
       text: `💰 Your Wallet\nBalance: ${wallet?.balance ?? 0} ETB`
+    });
+    return;
+  }
+
+  if (normalizedText === '🎫 My Tickets' || normalizedText.startsWith('/tickets') || normalizedText.startsWith('/mytickets')) {
+    await storage.clearUserScene(telegramId);
+    const round = await storage.getActiveRound();
+    if (!round) {
+      await api.sendMessage({ chat_id: chatId, text: 'No active lottery round at the moment.' });
+      return;
+    }
+
+    const tickets = await storage.getUserTickets(user.id, round.id);
+    if (!tickets.length) {
+      await api.sendMessage({
+        chat_id: chatId,
+        text: `You have not purchased any tickets for active Round #${round.roundNumber} yet. Use /play to buy one!`
+      });
+      return;
+    }
+
+    const ticketNumbers = tickets.map(t => t.ticketNumber).sort((a, b) => a - b);
+    await api.sendMessage({
+      chat_id: chatId,
+      text: `🎟️ Your tickets for Round #${round.roundNumber} (${tickets.length} total):\n` +
+            ticketNumbers.map(num => `🎫 Ticket #${num}`).join('\n')
     });
     return;
   }
@@ -137,10 +217,42 @@ export default async function (message, workerOrigin = '') {
       return;
     }
 
-    await storage.setUserScene(telegramId, 'withdraw_request');
+    let isMember = false;
+    try {
+      const member = await api._request('getChatMember', { chat_id: '@giftylottery', user_id: telegramId });
+      isMember = ['creator', 'administrator', 'member', 'restricted'].includes(member.status);
+    } catch (e) {
+      isMember = false;
+    }
+
+    if (!isMember) {
+      await api.sendMessage({
+        chat_id: chatId,
+        text: `⚠️ Withdrawal Requirement:\nBefore you can request a withdrawal of your winnings, you must join our Telegram group:\n👉 https://t.me/giftylottery\n\n(After joining, it's highly recommended to post a message in the group about your winning!)`
+      });
+      return;
+    }
+
+    const keyboard = {
+      inline_keyboard: [
+        [
+          { text: '50 ETB', callback_data: 'withdraw_amt:50' },
+          { text: '100 ETB', callback_data: 'withdraw_amt:100' }
+        ],
+        [
+          { text: `Max (${wallet.balance} ETB)`, callback_data: `withdraw_amt:${wallet.balance}` }
+        ],
+        [
+          { text: 'Custom Amount', callback_data: 'withdraw_amt:custom' }
+        ]
+      ]
+    };
+
+    await storage.clearUserScene(telegramId);
     await api.sendMessage({
       chat_id: chatId,
-      text: '💸 To withdraw:\nSend your request like this:\n[amount] [bank account or Telebirr number]\nExample: 500 Telebirr 0912345678'
+      text: `💸 Choose the amount to withdraw (Your balance: ${wallet.balance} ETB):`,
+      reply_markup: keyboard
     });
     return;
   }
@@ -233,6 +345,9 @@ export default async function (message, workerOrigin = '') {
       [
         { text: 'Settings', callback_data: 'admin:settings' },
         { text: 'Analytics', callback_data: 'admin:analytics' }
+      ],
+      [
+        { text: 'View Sold Tickets', callback_data: 'admin:view_sold_tickets' }
       ]
     ];
 
@@ -241,6 +356,71 @@ export default async function (message, workerOrigin = '') {
       text: `Admin dashboard\nPending deposits: ${pendingDeposits.length}\nPending withdrawals: ${pendingWithdrawals.length}\nRounds: ${rounds.length}\nTotal users: ${analytics.totalUsers}\nBanned users: ${analytics.totalBannedUsers}`,
       reply_markup: { inline_keyboard: buttons }
     });
+    return;
+  }
+
+  if (normalizedText.startsWith('/sold_tickets')) {
+    if (!isAdmin(telegramId)) {
+      await api.sendMessage({ chat_id: chatId, text: 'Access denied.' });
+      return;
+    }
+
+    const parts = normalizedText.split(/\s+/);
+    let round;
+
+    if (parts.length > 1) {
+      const roundNum = Number(parts[1]);
+      if (!Number.isFinite(roundNum)) {
+        await api.sendMessage({ chat_id: chatId, text: 'Usage: /sold_tickets [round_number]' });
+        return;
+      }
+      round = await storage.getRoundByNumber(roundNum);
+      if (!round) {
+        await api.sendMessage({ chat_id: chatId, text: `Round #${roundNum} not found.` });
+        return;
+      }
+    } else {
+      round = await storage.getActiveRound();
+      if (!round) {
+        round = await storage.getLastRound();
+      }
+      if (!round) {
+        await api.sendMessage({ chat_id: chatId, text: 'No rounds found.' });
+        return;
+      }
+    }
+
+    const tickets = await storage.getTicketsForRound(round.id);
+    if (!tickets.length) {
+      await api.sendMessage({ chat_id: chatId, text: `No tickets sold for Round #${round.roundNumber} yet.` });
+      return;
+    }
+
+    let text = `🎟️ Tickets sold for Round #${round.roundNumber} (${tickets.length} total):\n`;
+    for (const ticket of tickets) {
+      const userRec = await storage.getUserById(ticket.userId);
+      const userStr = userRec 
+        ? (userRec.username ? `@${userRec.username}` : `${userRec.firstName || ''} ${userRec.lastName || ''}`.trim() || `ID: ${userRec.telegramId}`)
+        : `User ID: ${ticket.userId}`;
+      text += `🎫 Ticket #${ticket.ticketNumber}: ${userStr} (DB ID: ${ticket.userId})\n`;
+    }
+    
+    if (text.length > 4000) {
+      const lines = text.split('\n');
+      let currentChunk = '';
+      for (const line of lines) {
+        if (currentChunk.length + line.length + 1 > 4000) {
+          await api.sendMessage({ chat_id: chatId, text: currentChunk });
+          currentChunk = '';
+        }
+        currentChunk += line + '\n';
+      }
+      if (currentChunk) {
+        await api.sendMessage({ chat_id: chatId, text: currentChunk });
+      }
+    } else {
+      await api.sendMessage({ chat_id: chatId, text: text });
+    }
     return;
   }
 
@@ -842,10 +1022,15 @@ export default async function (message, workerOrigin = '') {
     }
 
     const photo = message.photo[message.photo.length - 1];
-    const depositId = Number(user.sceneData);
+    const depositId = Number(user.depositId);
+    let depositAmt = 0;
     
     if (depositId) {
       await storage.updateDepositScreenshot(depositId, photo.file_id);
+      const depRec = await storage.getDepositById(depositId);
+      if (depRec) {
+        depositAmt = depRec.amount;
+      }
     }
     
     await storage.clearUserScene(telegramId);
@@ -856,7 +1041,7 @@ export default async function (message, workerOrigin = '') {
     });
 
     // Notify admins directly in chat
-    const caption = `💳 New deposit request pending approval\nUser: ${message.from.username ? '@' + message.from.username : message.from.first_name || 'Unknown'}\nDeposit ID: ${depositId}`;
+    const caption = `💳 New deposit request pending approval\nUser: ${message.from.username ? '@' + message.from.username : message.from.first_name || 'Unknown'}\nAmount: ${depositAmt} ETB\nDeposit ID: ${depositId}`;
     const keyboard = {
       inline_keyboard: [
         [
@@ -873,14 +1058,8 @@ export default async function (message, workerOrigin = '') {
     return;
   }
 
-  if (currentSceneState === 'withdraw_request') {
-    const parts = normalizedText.split(/\s+/);
-    if (parts.length < 2) {
-      await api.sendMessage({ chat_id: chatId, text: 'Please send amount and bank/Telebirr address.' });
-      return;
-    }
-    const amount = Number(parts[0]);
-    const address = parts.slice(1).join(' ');
+  if (currentSceneState === 'withdraw_amount_custom') {
+    const amount = Number(normalizedText);
     if (!Number.isFinite(amount) || amount <= 0) {
       await api.sendMessage({ chat_id: chatId, text: 'Please send a valid amount.' });
       return;
@@ -892,10 +1071,49 @@ export default async function (message, workerOrigin = '') {
       return;
     }
 
+    await storage.setUserScene(telegramId, `withdraw_account_custom:${amount}`);
+
+    if (user.cbeAccount) {
+      const keyboard = {
+        inline_keyboard: [
+          [
+            { text: `Saved: ${user.cbeAccount}`, callback_data: `withdraw_acc:saved:${amount}` }
+          ],
+          [
+            { text: 'Use New Account', callback_data: `withdraw_acc:new:${amount}` }
+          ]
+        ]
+      };
+      await api.sendMessage({
+        chat_id: chatId,
+        text: `💸 Withdraw ${amount} ETB.\n\nDo you want to use your saved CBE account, or enter a new one?`,
+        reply_markup: keyboard
+      });
+    } else {
+      await api.sendMessage({
+        chat_id: chatId,
+        text: `💸 Withdraw ${amount} ETB.\n\nPlease enter your CBE Account Number and Name (e.g. 1000123456789 Abebe Bikila):`
+      });
+    }
+    return;
+  }
+
+  if (currentSceneState.startsWith('withdraw_account_custom:')) {
+    const amount = Number(currentSceneState.split(':')[1]);
+    const address = normalizedText;
+    
+    if (address.length < 5) {
+      await api.sendMessage({ chat_id: chatId, text: 'Please enter a valid CBE Account and Name.' });
+      return;
+    }
+    
+    // Save account for future use
+    await storage.updateCbeAccount(telegramId, address);
+
     const withdrawal = await storage.createWithdrawal(user.id, amount, address);
     
     // Notify admins
-    const caption = `New withdrawal request\nUser: ${message.from.username || message.from.first_name || 'Unknown'}\nAmount: ${amount}\nAddress: ${address}\nWithdrawal ID: ${withdrawal.id}\nWallet Balance: ${walletInfo?.balance ?? 0} ETB`;
+    const caption = `New withdrawal request\nUser: ${message.from.username || message.from.first_name || 'Unknown'}\nAmount: ${amount}\nAddress: ${address}\nWithdrawal ID: ${withdrawal.id}`;
     const keyboard = {
       inline_keyboard: [
         [
@@ -907,53 +1125,18 @@ export default async function (message, workerOrigin = '') {
     for (const val of config.ADMIN_TELEGRAM_IDS.split(',').map((v) => Number(v.trim())).filter(Boolean)) {
       try {
         await api.sendMessage({ chat_id: val, text: caption, reply_markup: keyboard });
-      } catch (err) {
-        console.error(`Failed to send withdrawal notification to admin ${val}`, err);
-      }
+      } catch (err) { }
     }
     
     await storage.clearUserScene(telegramId);
     await api.sendMessage({
       chat_id: chatId,
-      text: 'Withdrawal request submitted for admin approval.'
+      text: `✅ Withdrawal request for ${amount} ETB to account \`${address}\` submitted for admin approval.`
     });
     return;
   }
 
-  if (currentSceneState === 'buy_ticket') {
-    const round = await scheduler.ensureRound();
-    if (!round) {
-      await api.sendMessage({ chat_id: chatId, text: 'No active round available.' });
-      await storage.clearUserScene(telegramId);
-      return;
-    }
-    const ticketNumber = Number(normalizedText);
-    if (!Number.isInteger(ticketNumber) || ticketNumber < 1 || ticketNumber > round.maxTickets) {
-      await api.sendMessage({ chat_id: chatId, text: `Choose a ticket number between 1 and ${round.maxTickets}.` });
-      return;
-    }
-    const tickets = await storage.getTicketsForRound(round.id);
-    const existing = tickets.find((entry) => entry.ticketNumber === ticketNumber);
-    if (existing) {
-      await api.sendMessage({ chat_id: chatId, text: 'That ticket number is already taken.' });
-      return;
-    }
-    const wallet = await storage.getWallet(user.id);
-    if (!wallet || wallet.balance < round.ticketPrice) {
-      await api.sendMessage({ chat_id: chatId, text: 'Insufficient balance. Please deposit funds first.' });
-      await storage.clearUserScene(telegramId);
-      return;
-    }
-    
-    await storage.buyTicket(round.id, user.id, ticketNumber);
-    await storage.updateWalletBalance(user.id, -round.ticketPrice);
-    await storage.addTransaction(user.id, 'lottery_purchase', round.ticketPrice, round.id, `Ticket ${ticketNumber}`);
-    await api.sendMessage({ chat_id: chatId, text: `Ticket ${ticketNumber} purchased successfully.` });
-    
-    await storage.clearUserScene(telegramId);
-    await scheduler.maybeDrawRound(round.id);
-    return;
-  }
+
 
   // Handle Photo Messages for deposit confirmations
   if (message.photo && message.photo.length) {

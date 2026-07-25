@@ -272,17 +272,36 @@
 
           const roundContainer = document.getElementById("active-round-info");
           if (data.activeRound) {
+            let ticketsHtml = '';
+            if (data.activeRoundTickets && data.activeRoundTickets.length > 0) {
+              ticketsHtml = `
+                    <div style="margin-top:16px; border-top:1px solid var(--glass-border); padding-top:12px; width: 100%;">
+                        <div style="font-size: 14px; font-weight: 600; margin-bottom: 8px; color: var(--accent);">🎟️ Sold Tickets:</div>
+                        <div style="max-height: 200px; overflow-y: auto; padding-right: 5px;">
+                            ${data.activeRoundTickets.map(t => 
+                                `<div style="display:flex; justify-content:space-between; font-size:12px; padding:4px 0; border-bottom: 1px dashed rgba(255,255,255,0.05)">
+                                    <span>🎫 Ticket #${t.ticketNumber}</span>
+                                    <span style="color:var(--text-secondary)">${t.userStr}</span>
+                                </div>`
+                            ).join('')}
+                        </div>
+                    </div>`;
+            } else {
+              ticketsHtml = `<div style="margin-top:16px; font-size:12px; color:var(--text-secondary)">No tickets sold for this round yet.</div>`;
+            }
+
             roundContainer.innerHTML = `
                         <div class="list-item">
                             <div>
                                 <div style="font-weight: 600;">Round #${data.activeRound.roundNumber}</div>
-                                <div style="font-size: 12px; color: var(--text-secondary);">Tickets Sold: ? / ${data.activeRound.maxTickets}</div>
+                                <div style="font-size: 12px; color: var(--text-secondary);">Tickets Sold: ${data.activeRound.ticketsSold || 0} / ${data.activeRound.maxTickets}</div>
                             </div>
                             <span class="status-badge status-${data.activeRound.status}">${data.activeRound.status}</span>
                         </div>
                         <div class="list-item">
                             <div style="font-size: 13px; color: var(--text-secondary);">Ticket Price: <span style="color:var(--text-primary)">${data.activeRound.ticketPrice} ETB</span></div>
                         </div>
+                        ${ticketsHtml}
                     `;
           } else {
             roundContainer.innerHTML =

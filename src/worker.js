@@ -7,6 +7,21 @@ import callbackQueryHandler from '../handlers/callback_query.js';
 import * as storage from '../lib/storage.js';
 import * as scheduler from '../lib/scheduler.js';
 
+let schemaEnsured = false;
+async function ensureD1Schema(env) {
+  if (schemaEnsured) return;
+  try {
+    const userInfo = await env.DB.prepare("SELECT name FROM pragma_table_info('users')").all();
+    if (userInfo && userInfo.results && !userInfo.results.some((row) => row.name === 'has_posted_in_group')) {
+      await env.DB.prepare('ALTER TABLE users ADD COLUMN has_posted_in_group INTEGER DEFAULT 0 NOT NULL').run();
+      console.log('Successfully added has_posted_in_group column to users table on D1.');
+    }
+    schemaEnsured = true;
+  } catch (err) {
+    console.error('Failed to ensure D1 schema:', err);
+  }
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -16,7 +31,10 @@ export default {
         const { dashboardHtml } = await import('../lib/dashboard.js');
         return new Response(dashboardHtml, {
           status: 200,
-          headers: { 'Content-Type': 'text/html' }
+          headers: {
+            'Content-Type': 'text/html',
+            'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0'
+          }
         });
       }
       return new Response('Lucky100 Telegram Bot is running.', {
@@ -36,6 +54,8 @@ export default {
       const dbInstance = getDb(env);
       setDb(dbInstance);
 
+      await ensureD1Schema(env);
+
       if (url.pathname === '/api/admin/data') {
         const body = await request.json();
         const adminIds = (env.ADMIN_TELEGRAM_IDS || '').split(',').map((v) => Number(v.trim())).filter(Boolean);
@@ -45,9 +65,22 @@ export default {
         }
         
         const analytics = await storage.getAnalytics();
+        let activeRoundTickets = [];
         if (analytics.activeRound) {
           const tickets = await storage.getTicketsForRound(analytics.activeRound.id);
           analytics.activeRound.ticketsSold = tickets.length;
+          
+          for (const ticket of tickets) {
+            const userRec = await storage.getUserById(ticket.userId);
+            const userStr = userRec 
+              ? (userRec.username ? `@${userRec.username}` : `${userRec.firstName || ''} ${userRec.lastName || ''}`.trim() || `ID: ${userRec.telegramId}`)
+              : `User ID: ${ticket.userId}`;
+            activeRoundTickets.push({
+              ticketNumber: ticket.ticketNumber,
+              userStr,
+              userId: ticket.userId
+            });
+          }
         }
 
         const rawPendingDeposits = await storage.listPendingDeposits();
@@ -85,6 +118,7 @@ export default {
 
         return new Response(JSON.stringify({
           ...analytics,
+          activeRoundTickets,
           pendingDeposits,
           pendingWithdrawals,
           settings,
@@ -163,9 +197,11 @@ export default {
             
             await storage.createRound(nextRoundNumber, max, price, nextEndsAt);
           } else if (body.action === 'force_draw') {
-            const activeRound = await storage.getActiveRound();
-            if (!activeRound) throw new Error('No active round to draw.');
-            await scheduler.finalizeRound(activeRound.id);
+            const lastRound = await storage.getLastRound();
+            if (!lastRound || (lastRound.status !== 'open' && lastRound.status !== 'closed')) {
+              throw new Error('No active or closed round to draw.');
+            }
+            await scheduler.finalizeRound(lastRound.id);
           } else if (body.action === 'send_broadcast') {
             if (!body.payload || !body.payload.message) throw new Error('Message is required.');
             const messageContent = body.payload.message;

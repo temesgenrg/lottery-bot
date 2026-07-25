@@ -9,8 +9,12 @@ export const users = sqliteTable('users', {
   languageCode: text('language_code'),
   isAdmin: integer('is_admin', { mode: 'boolean' }).default(false).notNull(),
   isBanned: integer('is_banned', { mode: 'boolean' }).default(false).notNull(),
+  hasPostedInGroup: integer('has_posted_in_group', { mode: 'boolean' }).default(false).notNull(),
+  sceneState: text('scene_state'),
+  depositId: integer('deposit_id'),
   referralCode: text('referral_code').unique(),
   referredBy: integer('referred_by'),
+  cbeAccount: text('cbe_account'),
   createdAt: text('created_at').default('CURRENT_TIMESTAMP').notNull(),
   updatedAt: text('updated_at').default('CURRENT_TIMESTAMP').notNull()
 });

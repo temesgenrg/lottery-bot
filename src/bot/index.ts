@@ -8,6 +8,46 @@ export function createBotHandlers(bot: Telegraf, db: LibSQLDatabase) {
   const storage = new StorageService(db);
   const scenes = new Map<number, { state: string; depositId?: number; ticketId?: number }>();
 
+  // Listen for messages in the @giftylottery group to track user posts
+  bot.use(async (ctx, next) => {
+    try {
+      if (ctx.chat && (ctx.chat.type === 'group' || ctx.chat.type === 'supergroup') && (ctx.chat as any).username === 'giftylottery') {
+        const fromId = ctx.from?.id;
+        if (fromId) {
+          const user = await storage.getUserByTelegramId(fromId);
+          if (user && !user.hasPostedInGroup) {
+            await storage.markUserPostedInGroup(user.id, true);
+            console.log(`User ${user.id} (@${user.username}) marked as posted in group.`);
+          }
+        }
+      }
+    } catch (err) {
+      console.error('Error checking group message:', err);
+    }
+    return next();
+  });
+
+  async function checkWithdrawalRequirements(ctx: Context, user: any): Promise<boolean> {
+    if (!ctx.from) return false;
+
+    let isMember = false;
+    try {
+      const member = await ctx.telegram.getChatMember('@giftylottery', ctx.from.id);
+      isMember = ['creator', 'administrator', 'member', 'restricted'].includes(member.status);
+    } catch (e) {
+      isMember = false;
+    }
+
+    if (!isMember) {
+      await ctx.reply(
+        `⚠️ Withdrawal Requirement:\nBefore you can request a withdrawal of your winnings, you must join our Telegram group:\n👉 https://t.me/giftylottery\n\n(After joining, it's highly recommended to post a message in the group about your winning!)`
+      );
+      return false;
+    }
+
+    return true;
+  }
+
   const ensureRound = async () => {
     const existingRound = await storage.getActiveRound();
     if (existingRound) {
@@ -53,7 +93,7 @@ export function createBotHandlers(bot: Telegraf, db: LibSQLDatabase) {
     const message = user
       ? `🎉 Welcome to Lucky100, ${name}!\n\n🎟️ Play the lottery\n💰 Manage your wallet\n💳 Deposit or withdraw funds easily\n\n📢 Your referral link: https://t.me/${(await ctx.telegram.getMe()).username}?start=ref_${user.referralCode}\nShare it with friends to earn rewards!`
       : '🎉 Welcome to Lucky100!';
-    await ctx.reply(message, Markup.keyboard([['🎟️ Play', '💰 Wallet'], ['💳 Deposit', '💸 Withdraw'], ['📜 History', '💬 Support', '❓ Help']]).resize());
+    await ctx.reply(message, Markup.keyboard([['🎟️ Play', '💰 Wallet'], ['💳 Deposit', '💸 Withdraw'], ['🎫 My Tickets', '📜 History'], ['💬 Support', '❓ Help']]).resize());
   });
 
   // Map emoji buttons to commands
@@ -94,6 +134,33 @@ export function createBotHandlers(bot: Telegraf, db: LibSQLDatabase) {
     await ctx.reply(`💰 Your Wallet\nBalance: ${wallet?.balance ?? 0}`);
   });
 
+  async function showUserTickets(ctx: Context) {
+    const user = await ensureUser(ctx);
+    if (!user) return;
+
+    const round = await storage.getActiveRound();
+    if (!round) {
+      await ctx.reply('No active lottery round at the moment.');
+      return;
+    }
+
+    const tickets = await storage.getUserTickets(user.id, round.id);
+    if (!tickets.length) {
+      await ctx.reply(`You have not purchased any tickets for active Round #${round.roundNumber} yet. Use /play to buy one!`);
+      return;
+    }
+
+    const ticketNumbers = tickets.map(t => t.ticketNumber).sort((a, b) => a - b);
+    await ctx.reply(
+      `🎟️ Your tickets for Round #${round.roundNumber} (${tickets.length} total):\n` +
+      ticketNumbers.map(num => `🎫 Ticket #${num}`).join('\n')
+    );
+  }
+
+  bot.hears('🎫 My Tickets', showUserTickets);
+  bot.command('tickets', showUserTickets);
+  bot.command('mytickets', showUserTickets);
+
   bot.hears('💳 Deposit', async (ctx) => {
     const user = await ensureUser(ctx);
     if (!user) return;
@@ -104,6 +171,7 @@ export function createBotHandlers(bot: Telegraf, db: LibSQLDatabase) {
   bot.hears('💸 Withdraw', async (ctx) => {
     const user = await ensureUser(ctx);
     if (!user) return;
+    if (!(await checkWithdrawalRequirements(ctx, user))) return;
     await ctx.reply('💸 To withdraw:\nSend your request like this:\n[amount] [wallet address]\nExample: 20 USDTTRC20');
     scenes.set(ctx.from!.id, { state: 'withdraw_request' });
   });
@@ -171,6 +239,7 @@ export function createBotHandlers(bot: Telegraf, db: LibSQLDatabase) {
   bot.command('withdraw', async (ctx) => {
     const user = await ensureUser(ctx);
     if (!user) return;
+    if (!(await checkWithdrawalRequirements(ctx, user))) return;
     await ctx.reply('💸 To withdraw:\nSend your request like this:\n[amount] [wallet address]\nExample: 20 USDTTRC20');
     scenes.set(ctx.from!.id, { state: 'withdraw_request' });
   });
@@ -216,6 +285,57 @@ export function createBotHandlers(bot: Telegraf, db: LibSQLDatabase) {
     await ctx.reply(`📜 Recent transactions:\n${lines}`);
   });
 
+  async function runDrawingAnimation(round: any, tickets: any[], winner: any, uniqueBuyers: any[]) {
+    const animationMessages: { buyerTelegramId: number; messageId: number }[] = [];
+    
+    for (const buyer of uniqueBuyers) {
+      if (buyer) {
+        try {
+          const msg = await bot.telegram.sendMessage(
+            buyer.telegramId, 
+            `🔮 Drawing Round #${round.roundNumber} 🔮\n\n🎡 Spinning the lottery wheel...\n[ ➖ ➖ ➖ ➖ ➖ ]`
+          );
+          animationMessages.push({ buyerTelegramId: buyer.telegramId, messageId: msg.message_id });
+        } catch (err) {
+          console.error(`Failed to send initial animation frame to ${buyer.telegramId}:`, err);
+        }
+      }
+    }
+
+    const totalFrames = 5;
+    for (let frame = 1; frame <= totalFrames; frame++) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      
+      const randomTickets: number[] = [];
+      for (let i = 0; i < 5; i++) {
+        randomTickets.push(Math.floor(Math.random() * 100) + 1);
+      }
+      
+      const frameText = `🔮 Drawing Round #${round.roundNumber} 🔮\n\n🎡 Selecting winning ticket...\n[ ${randomTickets.map(num => `🎫 ${String(num).padStart(2, '0')}`).join('  ')} ]`;
+      
+      await Promise.all(animationMessages.map(async (msgInfo) => {
+        try {
+          await bot.telegram.editMessageText(msgInfo.buyerTelegramId, msgInfo.messageId, undefined, frameText);
+        } catch (err) {
+          // ignore edit errors
+        }
+      }));
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+
+    const finalFrameText = `🔮 Drawing Round #${round.roundNumber} 🔮\n\n🎯 Drawing completed!\n[ 🎉 🎫 ${String(winner.ticketNumber).padStart(2, '0')} 🎉 ]`;
+    await Promise.all(animationMessages.map(async (msgInfo) => {
+      try {
+        await bot.telegram.editMessageText(msgInfo.buyerTelegramId, msgInfo.messageId, undefined, finalFrameText);
+      } catch (err) {
+        // ignore
+      }
+    }));
+    
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+  }
+
   async function finalizeRound(roundId: number) {
     const round = await storage.getActiveRound();
     if (!round || round.id !== roundId) {
@@ -228,25 +348,15 @@ export function createBotHandlers(bot: Telegraf, db: LibSQLDatabase) {
       return;
     }
 
-    // Pre-draw notification
-    const uniqueBuyerIds = [...new Set(tickets.map(t => t.userId))];
-    const uniqueBuyers = await Promise.all(uniqueBuyerIds.map(id => storage.getUserById(id)));
-    for (const buyer of uniqueBuyers) {
-      if (buyer) {
-        try {
-          await bot.telegram.sendMessage(buyer.telegramId, `🔔 Lottery round #${round.roundNumber} is now drawing... Best of luck!`);
-        } catch (err) {
-          console.error(`Failed to send pre-draw message to user ${buyer.telegramId}:`, err);
-        }
-      }
-    }
-
-    // Artificial 10-second suspense delay
-    await new Promise((resolve) => setTimeout(resolve, 10000));
-
     const winningIndex = Math.floor(Math.random() * tickets.length);
     const winner = tickets[winningIndex];
     if (winner) {
+      const uniqueBuyerIds = [...new Set(tickets.map(t => t.userId))];
+      const uniqueBuyers = await Promise.all(uniqueBuyerIds.map(id => storage.getUserById(id)));
+
+      // Run live drawing animation
+      await runDrawingAnimation(round, tickets, winner, uniqueBuyers);
+
       await storage.markRoundAsDrawn(round.id, winner.ticketNumber, winner.userId);
       
       // Calculate prize amount
@@ -260,13 +370,16 @@ export function createBotHandlers(bot: Telegraf, db: LibSQLDatabase) {
       await storage.addTransaction(winner.userId, 'lottery_win', prizeAmount, round.id, `Won round #${round.roundNumber} with ticket ${winner.ticketNumber}`);
       
       // Notify everyone
+      const winnerUser = await storage.getUserById(winner.userId);
+      const winnerUsernameStr = winnerUser?.username ? `@${winnerUser.username}` : (winnerUser?.firstName || 'User');
+
       for (const buyer of uniqueBuyers) {
         if (buyer) {
           try {
             if (buyer.id === winner.userId) {
-              await bot.telegram.sendMessage(buyer.telegramId, `🎉 Lottery round #${round.roundNumber} has been drawn!\nYou won with ticket ${winner.ticketNumber}!\n\nPrize of ${prizeAmount} has been credited to your wallet!`);
+              await bot.telegram.sendMessage(buyer.telegramId, `🎉 Congratulations! You have won the lottery!\n\n👤 Winner Username: ${winnerUsernameStr}\n🎟️ Round: #${round.roundNumber}\n🎫 Winning Ticket: ${winner.ticketNumber}\n💰 Prize of ${prizeAmount} has been credited to your wallet!`);
             } else {
-              await bot.telegram.sendMessage(buyer.telegramId, `ℹ️ Lottery round #${round.roundNumber} has been drawn.\nThe winning ticket was ${winner.ticketNumber}.\n\nBetter luck next time!`);
+              await bot.telegram.sendMessage(buyer.telegramId, `ℹ️ Lottery round #${round.roundNumber} has been drawn.\nThe winning ticket was ${winner.ticketNumber}.\n\nWinner: ${winnerUsernameStr}\n\nBetter luck next time!`);
             }
           } catch (err) {
             console.error(`Failed to send post-draw message to user ${buyer.telegramId}:`, err);
@@ -313,7 +426,8 @@ export function createBotHandlers(bot: Telegraf, db: LibSQLDatabase) {
       [Markup.button.callback('Manage Deposits', 'admin:show_deposits'), Markup.button.callback('Manage Withdrawals', 'admin:show_withdrawals')],
       [Markup.button.callback('Rounds', 'admin:show_rounds'), Markup.button.callback('Force Draw', 'admin:force_draw')],
       [Markup.button.callback('Broadcast', 'admin:broadcast'), Markup.button.callback('Ban/Unban', 'admin:ban_unban')],
-      [Markup.button.callback('Settings', 'admin:settings'), Markup.button.callback('Analytics', 'admin:analytics')]
+      [Markup.button.callback('Settings', 'admin:settings'), Markup.button.callback('Analytics', 'admin:analytics')],
+      [Markup.button.callback('View Sold Tickets', 'admin:view_sold_tickets')]
     ];
 
     await ctx.reply(
@@ -665,6 +779,12 @@ export function createBotHandlers(bot: Telegraf, db: LibSQLDatabase) {
       return;
     }
     const winner = tickets[Math.floor(Math.random() * tickets.length)];
+    const uniqueBuyerIds = [...new Set(tickets.map(t => t.userId))];
+    const uniqueBuyers = await Promise.all(uniqueBuyerIds.map(id => storage.getUserById(id)));
+
+    // Run live drawing animation
+    await runDrawingAnimation(round, tickets, winner, uniqueBuyers);
+
     await storage.markRoundAsDrawn(round.id, winner.ticketNumber, winner.userId);
     
     // Calculate prize amount
@@ -677,12 +797,88 @@ export function createBotHandlers(bot: Telegraf, db: LibSQLDatabase) {
     await storage.updateWalletBalance(winner.userId, prizeAmount);
     await storage.addTransaction(winner.userId, 'lottery_win', prizeAmount, round.id, `Won round #${round.roundNumber} with ticket ${winner.ticketNumber}`);
     
-    try {
-      await bot.telegram.sendMessage(winner.userId, `🎉 Round #${round.roundNumber} has been force-drawn. You won ticket ${winner.ticketNumber}! Prize of ${prizeAmount} has been credited to your wallet!`);
-    } catch (err) {
-      console.error(`Failed to send win message to user ${winner.userId}:`, err);
+    // Notify everyone
+    const winnerUser = await storage.getUserById(winner.userId);
+    const winnerUsernameStr = winnerUser?.username ? `@${winnerUser.username}` : (winnerUser?.firstName || 'User');
+
+    for (const buyer of uniqueBuyers) {
+      if (buyer) {
+        try {
+          if (buyer.id === winner.userId) {
+            await bot.telegram.sendMessage(buyer.telegramId, `🎉 Congratulations! You have won the lottery! (Force-Drawn)\n\n👤 Winner Username: ${winnerUsernameStr}\n🎟️ Round: #${round.roundNumber}\n🎫 Winning Ticket: ${winner.ticketNumber}\n💰 Prize of ${prizeAmount} has been credited to your wallet!`);
+          } else {
+            await bot.telegram.sendMessage(buyer.telegramId, `ℹ️ Lottery round #${round.roundNumber} has been force-drawn.\nThe winning ticket was ${winner.ticketNumber}.\n\nWinner: ${winnerUsernameStr}\n\nBetter luck next time!`);
+          }
+        } catch (err) {
+          console.error(`Failed to send post-draw message to user ${buyer.telegramId}:`, err);
+        }
+      }
     }
     await ctx.reply(`Round #${round.roundNumber} force-drawn. Winner ticket ${winner.ticketNumber}, prize ${prizeAmount}.`);
+  });
+
+  bot.command('sold_tickets', async (ctx) => {
+    if (!ctx.from || !isAdmin(ctx.from.id)) {
+      await ctx.reply('Access denied.');
+      return;
+    }
+
+    const parts = ctx.message.text.split(/\s+/);
+    let round: any;
+
+    if (parts.length > 1) {
+      const roundNum = Number(parts[1]);
+      if (!Number.isFinite(roundNum)) {
+        await ctx.reply('Usage: /sold_tickets [round_number]');
+        return;
+      }
+      round = await storage.getRoundByNumber(roundNum);
+      if (!round) {
+        await ctx.reply(`Round #${roundNum} not found.`);
+        return;
+      }
+    } else {
+      round = await storage.getActiveRound();
+      if (!round) {
+        round = await storage.getLastRound();
+      }
+      if (!round) {
+        await ctx.reply('No rounds found.');
+        return;
+      }
+    }
+
+    const tickets = await storage.getTicketsForRound(round.id);
+    if (!tickets.length) {
+      await ctx.reply(`No tickets sold for Round #${round.roundNumber} yet.`);
+      return;
+    }
+
+    let text = `🎟️ Tickets sold for Round #${round.roundNumber} (${tickets.length} total):\n`;
+    for (const ticket of tickets) {
+      const user = await storage.getUserById(ticket.userId);
+      const userStr = user 
+        ? (user.username ? `@${user.username}` : `${user.firstName || ''} ${user.lastName || ''}`.trim() || `ID: ${user.telegramId}`)
+        : `User ID: ${ticket.userId}`;
+      text += `🎫 Ticket #${ticket.ticketNumber}: ${userStr} (DB ID: ${ticket.userId})\n`;
+    }
+    
+    if (text.length > 4000) {
+      const lines = text.split('\n');
+      let currentChunk = '';
+      for (const line of lines) {
+        if (currentChunk.length + line.length + 1 > 4000) {
+          await ctx.reply(currentChunk);
+          currentChunk = '';
+        }
+        currentChunk += line + '\n';
+      }
+      if (currentChunk) {
+        await ctx.reply(currentChunk);
+      }
+    } else {
+      await ctx.reply(text);
+    }
   });
 
   bot.command('settings', async (ctx) => {
@@ -894,6 +1090,54 @@ export function createBotHandlers(bot: Telegraf, db: LibSQLDatabase) {
     await ctx.answerCbQuery();
   });
 
+  bot.action('admin:view_sold_tickets', async (ctx) => {
+    if (!ctx.from || !isAdmin(ctx.from.id)) {
+      await ctx.answerCbQuery('Access denied.');
+      return;
+    }
+
+    const round = await storage.getActiveRound();
+    if (!round) {
+      await ctx.reply('No active round found.');
+      await ctx.answerCbQuery();
+      return;
+    }
+
+    const tickets = await storage.getTicketsForRound(round.id);
+    if (!tickets.length) {
+      await ctx.reply(`No tickets sold for Round #${round.roundNumber} yet.`);
+      await ctx.answerCbQuery();
+      return;
+    }
+
+    let text = `🎟️ Tickets sold for Round #${round.roundNumber} (${tickets.length} total):\n`;
+    for (const ticket of tickets) {
+      const user = await storage.getUserById(ticket.userId);
+      const userStr = user 
+        ? (user.username ? `@${user.username}` : `${user.firstName || ''} ${user.lastName || ''}`.trim() || `ID: ${user.telegramId}`)
+        : `User ID: ${ticket.userId}`;
+      text += `🎫 Ticket #${ticket.ticketNumber}: ${userStr} (DB ID: ${ticket.userId})\n`;
+    }
+
+    if (text.length > 4000) {
+      const lines = text.split('\n');
+      let currentChunk = '';
+      for (const line of lines) {
+        if (currentChunk.length + line.length + 1 > 4000) {
+          await ctx.reply(currentChunk);
+          currentChunk = '';
+        }
+        currentChunk += line + '\n';
+      }
+      if (currentChunk) {
+        await ctx.reply(currentChunk);
+      }
+    } else {
+      await ctx.reply(text);
+    }
+    await ctx.answerCbQuery();
+  });
+
   bot.action(/^admin:support:(reply|resolve):(\d+)$/, async (ctx) => {
     if (!ctx.from || !isAdmin(ctx.from.id)) {
       await ctx.answerCbQuery('Access denied.');
@@ -1046,7 +1290,7 @@ export function createBotHandlers(bot: Telegraf, db: LibSQLDatabase) {
 
     if (ctx.message.text === '/cancel') {
       scenes.delete(ctx.from.id);
-      await ctx.reply('Command canceled.', Markup.keyboard([['🎟️ Play', '💰 Wallet'], ['💳 Deposit', '💸 Withdraw'], ['📜 History', '💬 Support', '❓ Help']]).resize());
+      await ctx.reply('Command canceled.', Markup.keyboard([['🎟️ Play', '💰 Wallet'], ['💳 Deposit', '💸 Withdraw'], ['🎫 My Tickets', '📜 History'], ['💬 Support', '❓ Help']]).resize());
       return;
     }
 
@@ -1077,7 +1321,7 @@ export function createBotHandlers(bot: Telegraf, db: LibSQLDatabase) {
         }
       }
 
-      await ctx.reply('Thank you! Your help request has been sent to our support team.', Markup.keyboard([['🎟️ Play', '💰 Wallet'], ['💳 Deposit', '💸 Withdraw'], ['📜 History', '💬 Support', '❓ Help']]).resize());
+      await ctx.reply('Thank you! Your help request has been sent to our support team.', Markup.keyboard([['🎟️ Play', '💰 Wallet'], ['💳 Deposit', '💸 Withdraw'], ['🎫 My Tickets', '📜 History'], ['💬 Support', '❓ Help']]).resize());
       scenes.delete(ctx.from.id);
       return;
     }

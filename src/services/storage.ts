@@ -292,6 +292,15 @@ export class StorageService {
     return this.getSupportTicketById(id);
   }
 
+  async markUserPostedInGroup(userId: number, posted: boolean) {
+    await this.db.update(schema.users).set({ hasPostedInGroup: posted, updatedAt: new Date().toISOString() }).where(eq(schema.users.id, userId));
+  }
+
+  async getRoundByNumber(roundNumber: number) {
+    const rounds = await this.db.select().from(schema.lotteryRounds).where(eq(schema.lotteryRounds.roundNumber, roundNumber)).limit(1);
+    return rounds[0];
+  }
+
   async exportTransactionsCSV(): Promise<string> {
     const transactions = await this.db.select().from(schema.transactions).orderBy(sql`${schema.transactions.createdAt} DESC`);
     const headers = ['id', 'user_id', 'type', 'amount', 'round_id', 'description', 'created_at'];
