@@ -9,7 +9,7 @@ services:
       - key: BOT_TOKEN
         sync: false
       - key: ADMIN_TELEGRAM_IDS
-        value: "123456789"
+        value: "1910288392"
       - key: DB_PATH
         value: "data/lucky100.sqlite"
       - key: TICKET_PRICE
