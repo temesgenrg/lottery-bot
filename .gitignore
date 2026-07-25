@@ -6,3 +6,4 @@ dist/
 *.log
 tmp_uuid.txt
 tail_logs.json
+data/
