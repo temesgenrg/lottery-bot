@@ -5,7 +5,7 @@ services:
     plan: free
     envVars:
       - key: BOT_TOKEN
-        sync: false
+        value: "8938112723:AAGfDGsgK9IA2xR7lDWR1xXT0CI3pHce-VA"
       - key: ADMIN_TELEGRAM_IDS
         value: "1910288392"
       - key: DB_PATH

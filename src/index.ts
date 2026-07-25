@@ -27,7 +27,9 @@ const db = createDatabase() as unknown as LibSQLDatabase;
 await ensureSchema(db);
 createBotHandlers(bot, db);
 
-bot.launch().catch((error) => {
+bot.launch({ dropPendingUpdates: true }).then(() => {
+  console.log('Bot is live and polling updates from Telegram!');
+}).catch((error) => {
   console.error('Failed to start bot', error);
   process.exit(1);
 });
