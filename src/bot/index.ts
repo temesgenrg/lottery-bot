@@ -88,12 +88,18 @@ export function createBotHandlers(bot: Telegraf, db: LibSQLDatabase) {
   }
 
   bot.start(async (ctx) => {
-    const user = await ensureUser(ctx);
-    const name = ctx.from?.first_name ?? 'player';
-    const message = user
-      ? `🎉 Welcome to Lucky100, ${name}!\n\n🎟️ Play the lottery\n💰 Manage your wallet\n💳 Deposit or withdraw funds easily\n\n📢 Your referral link: https://t.me/${(await ctx.telegram.getMe()).username}?start=ref_${user.referralCode}\nShare it with friends to earn rewards!`
-      : '🎉 Welcome to Lucky100!';
-    await ctx.reply(message, Markup.keyboard([['🎟️ Play', '💰 Wallet'], ['💳 Deposit', '💸 Withdraw'], ['🎫 My Tickets', '📜 History'], ['💬 Support', '❓ Help']]).resize());
+    try {
+      const user = await ensureUser(ctx);
+      const name = ctx.from?.first_name ?? 'player';
+      const botUsername = ctx.botInfo?.username ?? (await ctx.telegram.getMe().catch(() => ({ username: 'bot' }))).username;
+      const refLink = user?.referralCode ? `\n\n📢 Your referral link: https://t.me/${botUsername}?start=ref_${user.referralCode}\nShare it with friends to earn rewards!` : '';
+      const message = `🎉 Welcome to Lucky100, ${name}!\n\n🎟️ Play the lottery\n💰 Manage your wallet\n💳 Deposit or withdraw funds easily${refLink}`;
+      await ctx.reply(message, Markup.keyboard([['🎟️ Play', '💰 Wallet'], ['💳 Deposit', '💸 Withdraw'], ['🎫 My Tickets', '📜 History'], ['💬 Support', '❓ Help']]).resize());
+    } catch (err) {
+      console.error('Error in /start:', err);
+      const name = ctx.from?.first_name ?? 'player';
+      await ctx.reply(`🎉 Welcome to Lucky100, ${name}!`, Markup.keyboard([['🎟️ Play', '💰 Wallet'], ['💳 Deposit', '💸 Withdraw'], ['🎫 My Tickets', '📜 History'], ['💬 Support', '❓ Help']]).resize()).catch(() => {});
+    }
   });
 
   // Map emoji buttons to commands

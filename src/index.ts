@@ -24,6 +24,16 @@ server.listen(port, () => {
 const bot = new Telegraf(token);
 const db = createDatabase() as unknown as LibSQLDatabase;
 
+bot.use(async (ctx, next) => {
+  console.log(`Received update type: ${ctx.updateType} from ${ctx.from?.id}`);
+  return next();
+});
+
+bot.catch((err, ctx) => {
+  console.error(`Telegraf error for ${ctx.updateType}:`, err);
+  ctx.reply('An error occurred. Please try again.').catch(() => {});
+});
+
 await ensureSchema(db);
 createBotHandlers(bot, db);
 
